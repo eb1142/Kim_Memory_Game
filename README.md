@@ -18,3 +18,18 @@ pygame-compatible package and still uses `import pygame` in the code.
 - Press Esc to return to the menu. After an answer, choose **Play again** or **Main menu**.
 
 Object generation lives in `spawn_random_objects()`. The test round is prepared by `create_test_round()` and its choices by `create_answer_choices()`.
+
+## Browser extension (Chrome, Edge and other Chromium browsers)
+
+The `chrome-extension/` folder holds a JavaScript version of the game that opens
+as an 800×600 toolbar popup. It needs no build step and no permissions.
+
+1. Open `chrome://extensions` (or `edge://extensions`).
+2. Turn on **Developer mode**.
+3. Click **Load unpacked** and choose the `chrome-extension` folder.
+4. Pin the extension and click its toolbar icon to play.
+
+The rules match the Python version. The game is in `popup.js`: the logic is at
+the top (`spawnRandomObjects`, `createTestRound`, `createAnswerChoices`), and the
+canvas drawing comes after it. After editing, click the reload icon on the
+extension's card in `chrome://extensions`.

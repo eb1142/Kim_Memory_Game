@@ -1,0 +1,17 @@
+/* Chrome caps extension popups at 800 x 600, so the page is exactly that size. */
+html,
+body {
+  margin: 0;
+  padding: 0;
+  width: 800px;
+  height: 600px;
+  overflow: hidden;
+  background: #0c101a;
+}
+
+canvas {
+  display: block;
+  width: 800px;
+  height: 600px;
+  outline: none;
+}
