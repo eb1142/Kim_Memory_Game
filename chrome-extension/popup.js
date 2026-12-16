@@ -13,6 +13,13 @@ const MAX_OBJECT_COUNT = 10;
 const OBJECT_SIZE = 54;
 const CHOICE_COUNT = 4;
 
+// Progressive mode: one stage per object count, from the minimum to the maximum.
+const PROGRESSIVE_STAGES = Array.from(
+  { length: MAX_OBJECT_COUNT - MIN_OBJECT_COUNT + 1 },
+  (_, index) => MIN_OBJECT_COUNT + index
+);
+const CORRECT_PER_STAGE = 5;
+
 // Palette
 const BG_TOP = "#161d2b";
 const BG_BOTTOM = "#0c101a";
@@ -169,6 +176,34 @@ function createAnswerChoices(missing, visible, choiceCount = CHOICE_COUNT) {
 
   const choice = (s) => ({ shape: s.shape, color: s.color, x: 0, y: 0, size: OBJECT_SIZE });
   return shuffle([missing, ...distractors]).map(choice);
+}
+
+/**
+ * Progress through progressive mode. Each stage uses one more object than the
+ * last. CORRECT_PER_STAGE correct answers clear a stage; a single wrong
+ * answer ends the run.
+ */
+function newProgressiveRun() {
+  return { stage: 0, correctInStage: 0, totalCorrect: 0 };
+}
+
+const stageObjectCount = (run) => PROGRESSIVE_STAGES[run.stage];
+const isLastStage = (run) => run.stage === PROGRESSIVE_STAGES.length - 1;
+
+/** Record an answer: returns "game_over", "correct", "stage_cleared" or "complete". */
+function recordAnswer(run, correct) {
+  if (!correct) return "game_over";
+  run.totalCorrect++;
+  run.correctInStage++;
+  if (run.correctInStage < CORRECT_PER_STAGE) return "correct";
+  return isLastStage(run) ? "complete" : "stage_cleared";
+}
+
+/** Move on to the next stage after one has been cleared. */
+function advanceStage(run) {
+  if (isLastStage(run)) return;
+  run.stage++;
+  run.correctInStage = 0;
 }
 
 // ---------------------------------------------------------------------------
@@ -376,6 +411,32 @@ function drawObjectTile(item, cx, cy, caption, accent) {
   drawLabel(caption, cx, tile.y + tile.h + 12, accent, "top");
 }
 
+/** "CORRECT" and a row of pips, right-aligned, for the current stage. */
+function drawStageProgress(filled, right, cy) {
+  const radius = 5.5;
+  const gap = 17;
+  const firstX = right - (CORRECT_PER_STAGE - 1) * gap - radius;
+  for (let i = 0; i < CORRECT_PER_STAGE; i++) {
+    ctx.beginPath();
+    if (i < filled) {
+      ctx.arc(firstX + i * gap, cy, radius, 0, Math.PI * 2);
+      ctx.fillStyle = ACCENT;
+      ctx.fill();
+    } else {
+      ctx.arc(firstX + i * gap, cy, radius - 1, 0, Math.PI * 2);
+      ctx.lineWidth = 2;
+      ctx.strokeStyle = BORDER_STRONG;
+      ctx.stroke();
+    }
+  }
+  drawText("CORRECT", firstX - radius - 10, cy, {
+    font: FONTS.label,
+    color: SUBTLE,
+    align: "right",
+    tracking: 2,
+  });
+}
+
 // ---------------------------------------------------------------------------
 // Buttons
 // ---------------------------------------------------------------------------
@@ -403,11 +464,12 @@ function drawButton(b, f = FONTS.button) {
 // Layout (800 x 600)
 // ---------------------------------------------------------------------------
 
-const menuCard = rect(160, 60, 480, 490);
-const decreaseButton = button("−", rect(290, 312, 52, 52), "round");
-const increaseButton = button("+", rect(458, 312, 52, 52), "round");
-const playButton = button("Start game", rect(240, 416, 320, 52), "primary");
-const quitButton = button("Quit", rect(240, 480, 320, 46));
+const menuCard = rect(160, 40, 480, 530);
+const decreaseButton = button("−", rect(290, 292, 52, 52), "round");
+const increaseButton = button("+", rect(458, 292, 52, 52), "round");
+const playButton = button("Start game", rect(240, 392, 320, 50), "primary");
+const progressiveButton = button("Progressive mode", rect(240, 452, 320, 46));
+const quitButton = button("Quit", rect(240, 508, 320, 46));
 
 const boardFrame = rect(40, 86, 720, 356);
 const BOARD_PADDING = 18;
@@ -430,12 +492,16 @@ const choiceCards = Array.from({ length: CHOICE_COUNT }, (_, index) =>
 const resultCard = rect(150, 50, 500, 500);
 const playAgainButton = button("Play again", rect(210, 466, 180, 48), "primary");
 const resultMenuButton = button("Main menu", rect(410, 466, 180, 48));
+const gameOverMenuButton = button("Main menu", rect(310, 466, 180, 48), "primary");
 
 // ---------------------------------------------------------------------------
 // State
 // ---------------------------------------------------------------------------
 
-let state = "menu"; // menu | study | test | correct | incorrect
+let state = "menu"; // menu | study | test | correct | incorrect | complete | game_over
+let mode = "classic"; // classic | progressive
+let run = newProgressiveRun();
+let lastOutcome = "";
 let objectCount = OBJECT_COUNT;
 let objects = [];
 let visibleObjects = [];
@@ -444,9 +510,32 @@ let selectedChoice = null;
 let answerChoices = [];
 const mouse = { x: -1, y: -1 };
 
-function startGame() {
-  objects = spawnRandomObjects(objectCount, gameArea);
+function currentCount() {
+  return mode === "progressive" ? stageObjectCount(run) : objectCount;
+}
+
+function newBoard() {
+  objects = spawnRandomObjects(currentCount(), gameArea);
   state = "study";
+}
+
+function startGame() {
+  mode = "classic";
+  newBoard();
+}
+
+function startProgressive() {
+  mode = "progressive";
+  run = newProgressiveRun();
+  lastOutcome = "";
+  newBoard();
+}
+
+/** The result screen's main button: next board, or a new run when complete. */
+function continuePlaying() {
+  if (state === "complete") return startProgressive();
+  if (mode === "progressive" && lastOutcome === "stage_cleared") advanceStage(run);
+  newBoard();
 }
 
 function beginTest() {
@@ -460,7 +549,15 @@ function beginTest() {
 function choose(index) {
   if (!missingObject || index >= answerChoices.length) return;
   selectedChoice = answerChoices[index];
-  state = sameStyle(selectedChoice, missingObject) ? "correct" : "incorrect";
+  const correct = sameStyle(selectedChoice, missingObject);
+  if (mode === "progressive") {
+    lastOutcome = recordAnswer(run, correct);
+    if (lastOutcome === "complete" || lastOutcome === "game_over") {
+      state = lastOutcome;
+      return;
+    }
+  }
+  state = correct ? "correct" : "incorrect";
 }
 
 function changeCount(delta) {
@@ -468,9 +565,12 @@ function changeCount(delta) {
 }
 
 function clickableRects() {
-  if (state === "menu") return [decreaseButton, increaseButton, playButton, quitButton].map((b) => b.rect);
+  if (state === "menu") {
+    return [decreaseButton, increaseButton, playButton, progressiveButton, quitButton].map((b) => b.rect);
+  }
   if (state === "study") return [menuButton, beginTestButton].map((b) => b.rect);
   if (state === "test") return choiceCards;
+  if (state === "game_over") return [gameOverMenuButton.rect];
   return [playAgainButton, resultMenuButton].map((b) => b.rect);
 }
 
@@ -486,35 +586,47 @@ function drawHeader(label, heading) {
 function drawMenu() {
   drawPanel(menuCard, SURFACE, { radius: 24, border: BORDER, shadow: 28 });
   const cx = WIDTH / 2;
-  drawLabel("MEMORY TRAINING", cx, 118, ACCENT);
-  drawText("Kim's Game", cx, 162, { font: FONTS.title, color: TEXT });
-  drawText("Study the board, then spot what's missing.", cx, 210, { font: FONTS.body, color: MUTED });
+  drawLabel("MEMORY TRAINING", cx, 98, ACCENT);
+  drawText("Kim's Game", cx, 142, { font: FONTS.title, color: TEXT });
+  drawText("Study the board, then spot what's missing.", cx, 190, { font: FONTS.body, color: MUTED });
 
   ctx.beginPath();
-  ctx.moveTo(220, 248.5);
-  ctx.lineTo(580, 248.5);
+  ctx.moveTo(220, 228.5);
+  ctx.lineTo(580, 228.5);
   ctx.lineWidth = 1;
   ctx.strokeStyle = BORDER;
   ctx.stroke();
 
-  drawLabel("NUMBER OF OBJECTS", cx, 282, SUBTLE);
+  drawLabel("NUMBER OF OBJECTS", cx, 262, SUBTLE);
   drawButton(decreaseButton, FONTS.stepper);
   drawButton(increaseButton, FONTS.stepper);
-  drawText(String(objectCount), cx, 338, { font: FONTS.count, color: TEXT });
-  drawText(`Choose between ${MIN_OBJECT_COUNT} and ${MAX_OBJECT_COUNT}`, cx, 384, {
+  drawText(String(objectCount), cx, 318, { font: FONTS.count, color: TEXT });
+  drawText(`Choose between ${MIN_OBJECT_COUNT} and ${MAX_OBJECT_COUNT}`, cx, 364, {
     font: FONTS.small,
     color: SUBTLE,
   });
   drawButton(playButton);
+  drawButton(progressiveButton);
   drawButton(quitButton);
-  drawText("← →  adjust     ·     Enter  start", cx, 576, {
+  drawText("← →  adjust   ·   Enter  start   ·   P  progressive", cx, 586, {
     font: FONTS.small,
     color: SUBTLE,
   });
 }
 
+/** The small header label: "STEP n OF 2" in classic mode, the stage in progressive. */
+function stepLabel(step, name) {
+  if (mode !== "progressive") return `STEP ${step} OF 2  ·  ${name}`;
+  return `STAGE ${run.stage + 1} OF ${PROGRESSIVE_STAGES.length}  ·  ${name}`;
+}
+
+function drawProgressIfProgressive() {
+  if (mode === "progressive") drawStageProgress(run.correctInStage, boardFrame.x + boardFrame.w, 40);
+}
+
 function drawStudy() {
-  drawHeader("STEP 1 OF 2  ·  STUDY", `Memorize all ${objectCount} objects`);
+  drawHeader(stepLabel(1, "STUDY"), `Memorize all ${currentCount()} objects`);
+  drawProgressIfProgressive();
   drawBoard(boardFrame, objects);
   const buttonMiddle = beginTestButton.rect.y + beginTestButton.rect.h / 2;
   drawText("Press Enter or click Begin test when you're ready.", 40, buttonMiddle, {
@@ -527,7 +639,8 @@ function drawStudy() {
 }
 
 function drawTest() {
-  drawHeader("STEP 2 OF 2  ·  TEST", "Which object is missing?");
+  drawHeader(stepLabel(2, "TEST"), "Which object is missing?");
+  drawProgressIfProgressive();
   drawBoard(boardFrame, visibleObjects);
   answerChoices.forEach((item, index) => {
     const card = choiceCards[index];
@@ -556,23 +669,87 @@ function drawTest() {
   });
 }
 
-function drawResult() {
-  const correct = state === "correct";
+/** Title, message and main-button label for the result screen. */
+function resultText(correct) {
+  if (mode !== "progressive") {
+    return {
+      title: correct ? "Correct!" : "Not quite",
+      message: correct
+        ? "Great memory — you found the missing object."
+        : "Here's what you picked and what was missing.",
+      button: "Play again",
+    };
+  }
+  const stage = run.stage + 1;
+  if (lastOutcome === "stage_cleared") {
+    return {
+      title: `Stage ${stage} cleared!`,
+      message: `Next up: stage ${stage + 1} with ${PROGRESSIVE_STAGES[run.stage + 1]} objects.`,
+      button: "Next stage",
+    };
+  }
+  return {
+    title: "Correct!",
+    message: `${run.correctInStage} of ${CORRECT_PER_STAGE} correct on stage ${stage}.`,
+    button: "Continue",
+  };
+}
+
+function drawComplete() {
   const cx = WIDTH / 2;
   drawPanel(resultCard, SURFACE, { radius: 24, border: BORDER, shadow: 28 });
-  drawResultIcon(correct, cx, 122, 72);
-  drawText(correct ? "Correct!" : "Not quite", cx, 196, {
-    font: FONTS.result,
-    color: correct ? SUCCESS : DANGER,
+  drawResultIcon(true, cx, 122, 72);
+  drawText("All stages cleared!", cx, 196, { font: FONTS.result, color: SUCCESS });
+  const first = PROGRESSIVE_STAGES[0];
+  const last = PROGRESSIVE_STAGES[PROGRESSIVE_STAGES.length - 1];
+  drawText(`You beat progressive mode, from ${first} to ${last} objects.`, cx, 236, {
+    font: FONTS.body,
+    color: MUTED,
   });
+  const stats = [
+    ["STAGES", PROGRESSIVE_STAGES.length],
+    ["CORRECT", run.totalCorrect],
+  ];
+  stats.forEach(([caption, value], index) => {
+    const tile = rect(cx - 127 + index * 134, 284, 120, 100);
+    drawPanel(tile, BOARD, { radius: 14, border: BORDER });
+    const c = centerOf(tile);
+    drawText(String(value), c.x, c.y - 10, { font: FONTS.count, color: TEXT });
+    drawLabel(caption, c.x, tile.y + tile.h - 20, SUBTLE);
+  });
+  playAgainButton.label = "Play again";
+  drawButton(playAgainButton);
+  drawButton(resultMenuButton);
+}
+
+function drawGameOver() {
+  const cx = WIDTH / 2;
+  drawPanel(resultCard, SURFACE, { radius: 24, border: BORDER, shadow: 28 });
+  drawResultIcon(false, cx, 122, 72);
+  drawText("Game over", cx, 196, { font: FONTS.result, color: DANGER });
   drawText(
-    correct
-      ? "Great memory — you found the missing object."
-      : "Here's what you picked and what was missing.",
+    `You reached stage ${run.stage + 1} of ${PROGRESSIVE_STAGES.length} with ${run.totalCorrect} correct answers.`,
     cx,
     236,
     { font: FONTS.body, color: MUTED }
   );
+  drawObjectTile(selectedChoice, cx - 78, 330, "YOUR PICK", DANGER);
+  drawObjectTile(missingObject, cx + 78, 330, "MISSING", SUCCESS);
+  drawButton(gameOverMenuButton);
+}
+
+function drawResult() {
+  const correct = state === "correct";
+  const cx = WIDTH / 2;
+  const text = resultText(correct);
+  drawPanel(resultCard, SURFACE, { radius: 24, border: BORDER, shadow: 28 });
+  drawResultIcon(correct, cx, 122, 72);
+  drawText(text.title, cx, 196, {
+    font: FONTS.result,
+    color: correct ? SUCCESS : DANGER,
+  });
+  drawText(text.message, cx, 236, { font: FONTS.body, color: MUTED });
+  playAgainButton.label = text.button;
   if (correct || !selectedChoice) {
     drawObjectTile(missingObject, cx, 330, "MISSING", SUCCESS);
   } else {
@@ -588,6 +765,8 @@ function render() {
   if (state === "menu") drawMenu();
   else if (state === "study") drawStudy();
   else if (state === "test") drawTest();
+  else if (state === "complete") drawComplete();
+  else if (state === "game_over") drawGameOver();
   else drawResult();
 
   const hovering = clickableRects().some((r) => contains(r, mouse));
@@ -626,6 +805,7 @@ canvas.addEventListener("mousedown", (event) => {
     if (hit(decreaseButton)) changeCount(-1);
     else if (hit(increaseButton)) changeCount(1);
     else if (hit(playButton)) startGame();
+    else if (hit(progressiveButton)) startProgressive();
     else if (hit(quitButton)) window.close();
   } else if (state === "study") {
     if (hit(beginTestButton)) beginTest();
@@ -633,8 +813,10 @@ canvas.addEventListener("mousedown", (event) => {
   } else if (state === "test") {
     const index = choiceCards.findIndex((card) => contains(card, point));
     if (index !== -1) choose(index);
+  } else if (state === "game_over") {
+    if (hit(gameOverMenuButton)) state = "menu";
   } else {
-    if (hit(playAgainButton)) startGame();
+    if (hit(playAgainButton)) continuePlaying();
     else if (hit(resultMenuButton)) state = "menu";
   }
   render();
@@ -654,6 +836,8 @@ window.addEventListener("keydown", (event) => {
     else state = "menu";
   } else if (state === "menu" && (key === "Enter" || key === " ")) {
     startGame();
+  } else if (state === "menu" && (key === "p" || key === "P")) {
+    startProgressive();
   } else if (state === "menu" && (key === "ArrowLeft" || key === "ArrowDown")) {
     changeCount(-1);
   } else if (state === "menu" && (key === "ArrowRight" || key === "ArrowUp")) {
@@ -662,6 +846,10 @@ window.addEventListener("keydown", (event) => {
     beginTest();
   } else if (state === "test" && code in ANSWER_KEYS) {
     choose(ANSWER_KEYS[code]);
+  } else if (["correct", "incorrect", "complete"].includes(state) && key === "Enter") {
+    continuePlaying();
+  } else if (state === "game_over" && key === "Enter") {
+    state = "menu";
   } else {
     handled = false;
   }

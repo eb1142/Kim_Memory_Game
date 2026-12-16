@@ -16,6 +16,10 @@ MIN_OBJECT_COUNT = 3
 MAX_OBJECT_COUNT = 10
 OBJECT_SIZE = 58
 
+# Progressive mode: one stage per object count, from the minimum to the maximum.
+PROGRESSIVE_STAGES = tuple(range(MIN_OBJECT_COUNT, MAX_OBJECT_COUNT + 1))
+CORRECT_PER_STAGE = 5
+
 # Rendering quality: shapes and rounded panels are drawn this many times larger
 # and smoothly scaled down, which gives clean anti-aliased edges.
 SUPERSAMPLE = 4
@@ -203,6 +207,43 @@ def create_answer_choices(
 
 def is_same_style(a: GameObject, b: GameObject) -> bool:
     return a.shape == b.shape and a.color == b.color
+
+
+@dataclass
+class ProgressiveRun:
+    """Progress through progressive mode.
+
+    Each stage uses one more object than the last. CORRECT_PER_STAGE correct
+    answers clear a stage; a single wrong answer ends the run.
+    """
+
+    stage: int = 0
+    correct_in_stage: int = 0
+    total_correct: int = 0
+
+    @property
+    def object_count(self) -> int:
+        return PROGRESSIVE_STAGES[self.stage]
+
+    @property
+    def is_last_stage(self) -> bool:
+        return self.stage == len(PROGRESSIVE_STAGES) - 1
+
+    def record_answer(self, correct: bool) -> str:
+        """Record an answer: returns "game_over", "correct", "stage_cleared" or "complete"."""
+        if not correct:
+            return "game_over"
+        self.total_correct += 1
+        self.correct_in_stage += 1
+        if self.correct_in_stage < CORRECT_PER_STAGE:
+            return "correct"
+        return "complete" if self.is_last_stage else "stage_cleared"
+
+    def advance(self) -> None:
+        """Move on to the next stage after one has been cleared."""
+        if not self.is_last_stage:
+            self.stage += 1
+            self.correct_in_stage = 0
 
 
 # ---------------------------------------------------------------------------
@@ -464,6 +505,39 @@ def result_icon(correct: bool, diameter: int) -> pygame.Surface:
     return _surface_cache[key]
 
 
+def progress_pip(filled: bool, diameter: int) -> pygame.Surface:
+    """A small anti-aliased dot: solid when filled, an outline ring when not."""
+    key = ("pip", filled, diameter)
+    if key not in _surface_cache:
+        s = diameter * SUPERSAMPLE
+        big = pygame.Surface((s, s), pygame.SRCALPHA)
+        if filled:
+            pygame.draw.circle(big, ACCENT, (s / 2, s / 2), s / 2)
+        else:
+            pygame.draw.circle(big, BORDER_STRONG, (s / 2, s / 2), s / 2, round(s * 0.18))
+        _surface_cache[key] = pygame.transform.smoothscale(big, (diameter, diameter))
+    return _surface_cache[key]
+
+
+def draw_stage_progress(
+    surface: pygame.Surface,
+    fonts: dict[str, pygame.font.Font],
+    filled: int,
+    right: int,
+    centery: int,
+) -> None:
+    """Draw 'CORRECT' and a row of pips, right-aligned, for the current stage."""
+    diameter, gap = 12, 18
+    first_x = right - (CORRECT_PER_STAGE - 1) * gap - diameter // 2
+    for index in range(CORRECT_PER_STAGE):
+        pip = progress_pip(index < filled, diameter)
+        surface.blit(pip, pip.get_rect(center=(first_x + index * gap, centery)))
+    draw_text(
+        surface, "CORRECT", fonts["label"], SUBTLE, tracked=True,
+        midright=(first_x - diameter // 2 - 10, centery),
+    )
+
+
 def load_font(size: int, *, bold: bool = False) -> pygame.font.Font:
     """Load a clean system UI font, falling back to pygame's default font."""
     candidates = ["segoeuisemibold"] if bold else []
@@ -611,11 +685,12 @@ def main() -> None:
     }
 
     # Menu
-    menu_card = pygame.Rect(240, 70, 480, 490)
-    decrease_button = Button("−", pygame.Rect(370, 322, 52, 52), "round")
-    increase_button = Button("+", pygame.Rect(538, 322, 52, 52), "round")
-    play_button = Button("Start game", pygame.Rect(320, 426, 320, 52), "primary")
-    quit_button = Button("Quit", pygame.Rect(320, 490, 320, 46))
+    menu_card = pygame.Rect(240, 60, 480, 540)
+    decrease_button = Button("−", pygame.Rect(370, 312, 52, 52), "round")
+    increase_button = Button("+", pygame.Rect(538, 312, 52, 52), "round")
+    play_button = Button("Start game", pygame.Rect(320, 412, 320, 50), "primary")
+    progressive_button = Button("Progressive mode", pygame.Rect(320, 472, 320, 46))
+    quit_button = Button("Quit", pygame.Rect(320, 528, 320, 46))
 
     # Study
     start_test_button = Button("Begin test", pygame.Rect(740, 556, 140, 48), "primary")
@@ -625,8 +700,12 @@ def main() -> None:
     result_card = pygame.Rect(230, 60, 500, 500)
     play_again_button = Button("Play again", pygame.Rect(290, 476, 180, 50), "primary")
     result_menu_button = Button("Main menu", pygame.Rect(490, 476, 180, 50))
+    game_over_menu_button = Button("Main menu", pygame.Rect(390, 476, 180, 50), "primary")
 
-    state = "menu"
+    state = "menu"  # menu | study | test | result | incorrect | complete | game_over
+    mode = "classic"  # classic | progressive
+    run = ProgressiveRun()
+    last_outcome = ""
     object_count = OBJECT_COUNT
     game_area = pygame.Rect(98, 118, 764, 344)
     objects: list[GameObject] = []
@@ -643,6 +722,54 @@ def main() -> None:
     current_cursor = None
     running = True
 
+    def current_count() -> int:
+        return run.object_count if mode == "progressive" else object_count
+
+    def new_board() -> None:
+        nonlocal objects, state
+        objects = spawn_random_objects(current_count(), game_area)
+        state = "study"
+
+    def start_classic() -> None:
+        nonlocal mode
+        mode = "classic"
+        new_board()
+
+    def start_progressive() -> None:
+        nonlocal mode, run, last_outcome
+        mode = "progressive"
+        run = ProgressiveRun()
+        last_outcome = ""
+        new_board()
+
+    def begin_test() -> None:
+        nonlocal visible_objects, missing_object, answer_choices, state
+        visible_objects, missing_object = create_test_round(objects)
+        answer_choices = create_answer_choices(missing_object, visible_objects)
+        state = "test"
+
+    def answer(index: int) -> None:
+        nonlocal selected_choice, state, last_outcome
+        if missing_object is None:
+            return
+        selected_choice = answer_choices[index]
+        correct = is_same_style(selected_choice, missing_object)
+        if mode == "progressive":
+            last_outcome = run.record_answer(correct)
+            if last_outcome in ("complete", "game_over"):
+                state = last_outcome
+                return
+        state = "result" if correct else "incorrect"
+
+    def continue_playing() -> None:
+        """The result screen's main button: next board, or a new run when complete."""
+        if state == "complete":
+            start_progressive()
+            return
+        if mode == "progressive" and last_outcome == "stage_cleared":
+            run.advance()
+        new_board()
+
     while running:
         for event in pygame.event.get():
             if event.type == pygame.QUIT:
@@ -654,24 +781,21 @@ def main() -> None:
                     else:
                         state = "menu"
                 elif state == "menu" and event.key in (pygame.K_RETURN, pygame.K_SPACE):
-                    objects = spawn_random_objects(object_count, game_area)
-                    state = "study"
+                    start_classic()
+                elif state == "menu" and event.key == pygame.K_p:
+                    start_progressive()
                 elif state == "menu" and event.key in (pygame.K_LEFT, pygame.K_DOWN):
                     object_count = max(MIN_OBJECT_COUNT, object_count - 1)
                 elif state == "menu" and event.key in (pygame.K_RIGHT, pygame.K_UP):
                     object_count = min(MAX_OBJECT_COUNT, object_count + 1)
                 elif state == "study" and event.key == pygame.K_RETURN:
-                    visible_objects, missing_object = create_test_round(objects)
-                    answer_choices = create_answer_choices(missing_object, visible_objects)
-                    state = "test"
+                    begin_test()
                 elif state == "test" and event.key in ANSWER_KEY_INDEX:
-                    if missing_object is not None:
-                        selected_choice = answer_choices[ANSWER_KEY_INDEX[event.key]]
-                        state = (
-                            "result"
-                            if is_same_style(selected_choice, missing_object)
-                            else "incorrect"
-                        )
+                    answer(ANSWER_KEY_INDEX[event.key])
+                elif state in ("result", "incorrect", "complete") and event.key == pygame.K_RETURN:
+                    continue_playing()
+                elif state == "game_over" and event.key == pygame.K_RETURN:
+                    state = "menu"
             elif event.type == pygame.MOUSEBUTTONDOWN and event.button == 1:
                 if state == "menu":
                     if decrease_button.contains(event.pos):
@@ -679,42 +803,39 @@ def main() -> None:
                     elif increase_button.contains(event.pos):
                         object_count = min(MAX_OBJECT_COUNT, object_count + 1)
                     elif play_button.contains(event.pos):
-                        objects = spawn_random_objects(object_count, game_area)
-                        state = "study"
+                        start_classic()
+                    elif progressive_button.contains(event.pos):
+                        start_progressive()
                     elif quit_button.contains(event.pos):
                         running = False
                 elif state == "study":
                     if start_test_button.contains(event.pos):
-                        visible_objects, missing_object = create_test_round(objects)
-                        answer_choices = create_answer_choices(missing_object, visible_objects)
-                        state = "test"
+                        begin_test()
                     elif menu_button.contains(event.pos):
                         state = "menu"
                 elif state == "test":
-                    if missing_object is not None:
-                        for index, card in enumerate(choice_cards):
-                            if card.collidepoint(event.pos):
-                                selected_choice = answer_choices[index]
-                                state = (
-                                    "result"
-                                    if is_same_style(selected_choice, missing_object)
-                                    else "incorrect"
-                                )
-                                break
-                elif state in ("result", "incorrect"):
+                    for index, card in enumerate(choice_cards):
+                        if card.collidepoint(event.pos):
+                            answer(index)
+                            break
+                elif state in ("result", "incorrect", "complete"):
                     if play_again_button.contains(event.pos):
-                        objects = spawn_random_objects(object_count, game_area)
-                        state = "study"
+                        continue_playing()
                     elif result_menu_button.contains(event.pos):
+                        state = "menu"
+                elif state == "game_over":
+                    if game_over_menu_button.contains(event.pos):
                         state = "menu"
 
         mouse = pygame.mouse.get_pos()
         if state == "menu":
-            clickable = [decrease_button, increase_button, play_button, quit_button]
+            clickable = [decrease_button, increase_button, play_button, progressive_button, quit_button]
         elif state == "study":
             clickable = [start_test_button, menu_button]
         elif state == "test":
             clickable = []
+        elif state == "game_over":
+            clickable = [game_over_menu_button]
         else:
             clickable = [play_again_button, result_menu_button]
         hovering = any(button.contains(mouse) for button in clickable) or (
@@ -727,40 +848,49 @@ def main() -> None:
 
         screen.blit(background_surface(SCREEN_SIZE), (0, 0))
 
+        if mode == "progressive":
+            step_prefix = f"STAGE {run.stage + 1} OF {len(PROGRESSIVE_STAGES)}"
+        else:
+            step_prefix = None
+
         if state == "menu":
             draw_panel(screen, menu_card, SURFACE, radius=24, border=BORDER, shadow=28)
-            draw_text(screen, "MEMORY TRAINING", fonts["label"], ACCENT, tracked=True, center=(480, 128))
-            draw_text(screen, "Kim's Game", fonts["title"], TEXT, center=(480, 172))
+            draw_text(screen, "MEMORY TRAINING", fonts["label"], ACCENT, tracked=True, center=(480, 118))
+            draw_text(screen, "Kim's Game", fonts["title"], TEXT, center=(480, 162))
             draw_text(
                 screen,
                 "Study the board, then spot what's missing.",
                 fonts["body"],
                 MUTED,
-                center=(480, 220),
+                center=(480, 210),
             )
-            pygame.draw.line(screen, BORDER, (300, 258), (660, 258))
-            draw_text(screen, "NUMBER OF OBJECTS", fonts["label"], SUBTLE, tracked=True, center=(480, 292))
+            pygame.draw.line(screen, BORDER, (300, 248), (660, 248))
+            draw_text(screen, "NUMBER OF OBJECTS", fonts["label"], SUBTLE, tracked=True, center=(480, 282))
             decrease_button.draw(screen, fonts["stepper"])
             increase_button.draw(screen, fonts["stepper"])
-            draw_text(screen, str(object_count), fonts["count"], TEXT, center=(480, 346))
+            draw_text(screen, str(object_count), fonts["count"], TEXT, center=(480, 336))
             draw_text(
                 screen,
                 f"Choose between {MIN_OBJECT_COUNT} and {MAX_OBJECT_COUNT}",
                 fonts["small"],
                 SUBTLE,
-                center=(480, 394),
+                center=(480, 384),
             )
             play_button.draw(screen, fonts["button"])
+            progressive_button.draw(screen, fonts["button"])
             quit_button.draw(screen, fonts["button"])
             draw_text(
                 screen,
-                "← →  adjust     ·     Enter  start     ·     Esc  quit",
+                "← →  adjust   ·   Enter  start   ·   P  progressive   ·   Esc  quit",
                 fonts["small"],
                 SUBTLE,
-                center=(480, 598),
+                center=(480, 620),
             )
         elif state == "study":
-            draw_header(screen, fonts, "STEP 1 OF 2  ·  STUDY", f"Memorize all {object_count} objects")
+            label = f"{step_prefix}  ·  STUDY" if step_prefix else "STEP 1 OF 2  ·  STUDY"
+            draw_header(screen, fonts, label, f"Memorize all {current_count()} objects")
+            if mode == "progressive":
+                draw_stage_progress(screen, fonts, run.correct_in_stage, game_area.right, 46)
             draw_object_board(screen, game_area, objects)
             draw_text(
                 screen,
@@ -772,7 +902,10 @@ def main() -> None:
             menu_button.draw(screen, fonts["button"])
             start_test_button.draw(screen, fonts["button"])
         elif state == "test":
-            draw_header(screen, fonts, "STEP 2 OF 2  ·  TEST", "Which object is missing?")
+            label = f"{step_prefix}  ·  TEST" if step_prefix else "STEP 2 OF 2  ·  TEST"
+            draw_header(screen, fonts, label, "Which object is missing?")
+            if mode == "progressive":
+                draw_stage_progress(screen, fonts, run.correct_in_stage, game_area.right, 46)
             draw_object_board(screen, game_area, visible_objects)
             for index, (card, item) in enumerate(zip(choice_cards, answer_choices)):
                 hovered = card.collidepoint(mouse)
@@ -804,26 +937,79 @@ def main() -> None:
                 SUBTLE,
                 center=(480, 624),
             )
-        else:
-            correct = state == "result"
+        elif state == "complete":
             draw_panel(screen, result_card, SURFACE, radius=24, border=BORDER, shadow=28)
-            screen.blit(result_icon(correct, 76), result_icon(correct, 76).get_rect(center=(480, 132)))
+            screen.blit(result_icon(True, 76), result_icon(True, 76).get_rect(center=(480, 132)))
+            draw_text(screen, "All stages cleared!", fonts["result"], SUCCESS, center=(480, 208))
             draw_text(
                 screen,
-                "Correct!" if correct else "Not quite",
-                fonts["result"],
-                SUCCESS if correct else DANGER,
-                center=(480, 208),
-            )
-            draw_text(
-                screen,
-                "Great memory — you found the missing object."
-                if correct
-                else "Here's what you picked and what was missing.",
+                f"You beat progressive mode, from {PROGRESSIVE_STAGES[0]} "
+                f"to {PROGRESSIVE_STAGES[-1]} objects.",
                 fonts["body"],
                 MUTED,
                 center=(480, 248),
             )
+            stats = [
+                ("STAGES", len(PROGRESSIVE_STAGES)),
+                ("CORRECT", run.total_correct),
+            ]
+            for index, (caption, value) in enumerate(stats):
+                tile = pygame.Rect(0, 0, 124, 104)
+                tile.center = (410 + index * 140, 352)
+                draw_panel(screen, tile, BOARD, radius=14, border=BORDER)
+                draw_text(screen, str(value), fonts["count"], TEXT, center=(tile.centerx, tile.centery - 10))
+                draw_text(
+                    screen, caption, fonts["label"], SUBTLE, tracked=True,
+                    center=(tile.centerx, tile.bottom - 22),
+                )
+            play_again_button.label = "Play again"
+            play_again_button.draw(screen, fonts["button"])
+            result_menu_button.draw(screen, fonts["button"])
+        elif state == "game_over":
+            draw_panel(screen, result_card, SURFACE, radius=24, border=BORDER, shadow=28)
+            screen.blit(result_icon(False, 76), result_icon(False, 76).get_rect(center=(480, 132)))
+            draw_text(screen, "Game over", fonts["result"], DANGER, center=(480, 208))
+            draw_text(
+                screen,
+                f"You reached stage {run.stage + 1} of {len(PROGRESSIVE_STAGES)} "
+                f"with {run.total_correct} correct answers.",
+                fonts["body"],
+                MUTED,
+                center=(480, 248),
+            )
+            if missing_object is not None and selected_choice is not None:
+                draw_object_tile(screen, fonts, selected_choice, (400, 352), "YOUR PICK", DANGER)
+                draw_object_tile(screen, fonts, missing_object, (560, 352), "MISSING", SUCCESS)
+            game_over_menu_button.draw(screen, fonts["button"])
+        else:
+            correct = state == "result"
+            if mode == "progressive":
+                stage_number = run.stage + 1
+                if last_outcome == "stage_cleared":
+                    title = f"Stage {stage_number} cleared!"
+                    message = (
+                        f"Next up: stage {stage_number + 1} with "
+                        f"{PROGRESSIVE_STAGES[run.stage + 1]} objects."
+                    )
+                else:
+                    title = "Correct!"
+                    message = (
+                        f"{run.correct_in_stage} of {CORRECT_PER_STAGE} correct "
+                        f"on stage {stage_number}."
+                    )
+                play_again_button.label = "Next stage" if last_outcome == "stage_cleared" else "Continue"
+            else:
+                title = "Correct!" if correct else "Not quite"
+                message = (
+                    "Great memory — you found the missing object."
+                    if correct
+                    else "Here's what you picked and what was missing."
+                )
+                play_again_button.label = "Play again"
+            draw_panel(screen, result_card, SURFACE, radius=24, border=BORDER, shadow=28)
+            screen.blit(result_icon(correct, 76), result_icon(correct, 76).get_rect(center=(480, 132)))
+            draw_text(screen, title, fonts["result"], SUCCESS if correct else DANGER, center=(480, 208))
+            draw_text(screen, message, fonts["body"], MUTED, center=(480, 248))
             if missing_object is not None:
                 if correct or selected_choice is None:
                     draw_object_tile(screen, fonts, missing_object, (480, 352), "MISSING", SUCCESS)
