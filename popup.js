@@ -1,4 +1,4 @@
-// Kim's Memory Game: a browser-extension popup version of the pygame game.
+// Kim's Memory Game: a visual memory game that runs as a browser-extension popup.
 "use strict";
 
 // ---------------------------------------------------------------------------

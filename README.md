@@ -1,13 +1,17 @@
 # Kim's Memory Game
 
-A small Python + pygame-ce starter for a visual memory game. pygame-ce is a
-pygame-compatible package and still uses `import pygame` in the code.
+A visual memory game for Chrome, Edge and other Chromium browsers. It opens as
+an 800×600 toolbar popup and needs no build step and no permissions.
 
-## Setup
+## Install
 
-1. Activate the project's Python environment.
-2. Install the dependency with `pip install -r requirements.txt`.
-3. Run `python main.py`.
+1. Open `chrome://extensions` (or `edge://extensions`).
+2. Turn on **Developer mode**.
+3. Click **Load unpacked** and choose this project's folder.
+4. Pin the extension and click its toolbar icon to play.
+
+After editing the code, click the reload icon on the extension's card in
+`chrome://extensions`.
 
 ## How to play
 
@@ -24,23 +28,11 @@ Click **Progressive mode** in the menu (or press P). You start with 3 objects;
 10. One wrong answer ends the run: a Game over screen shows what you picked
 and how far you got, then takes you back to the main menu. The dots at the top
 right show progress through the current stage. Clearing the 10-object stage
-ends the game and shows your totals. The stages and the
-answers needed are set by `PROGRESSIVE_STAGES` and `CORRECT_PER_STAGE` (the
-same names are used in both versions).
+ends the game and shows your totals.
 
-Object generation lives in `spawn_random_objects()`. The test round is prepared by `create_test_round()` and its choices by `create_answer_choices()`.
+## Code
 
-## Browser extension (Chrome, Edge and other Chromium browsers)
-
-The `chrome-extension/` folder holds a JavaScript version of the game that opens
-as an 800×600 toolbar popup. It needs no build step and no permissions.
-
-1. Open `chrome://extensions` (or `edge://extensions`).
-2. Turn on **Developer mode**.
-3. Click **Load unpacked** and choose the `chrome-extension` folder.
-4. Pin the extension and click its toolbar icon to play.
-
-The rules match the Python version. The game is in `popup.js`: the logic is at
-the top (`spawnRandomObjects`, `createTestRound`, `createAnswerChoices`), and the
-canvas drawing comes after it. After editing, click the reload icon on the
-extension's card in `chrome://extensions`.
+Everything is in `popup.js`. The settings are at the top, including
+`PROGRESSIVE_STAGES` and `CORRECT_PER_STAGE` for progressive mode. Next comes
+the game logic (`spawnRandomObjects`, `createTestRound`, `createAnswerChoices`
+and the progressive-run helpers), then the canvas drawing and input handling.
