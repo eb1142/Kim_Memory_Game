@@ -30,9 +30,21 @@ and how far you got, then takes you back to the main menu. The dots at the top
 right show progress through the current stage. Clearing the 10-object stage
 ends the game and shows your totals.
 
+**Scoring:** each correct answer earns 1000 points, minus 50 for every whole
+second the round takes, never below 0. The clock starts when the board
+appears, so study time counts too. Your score and the points still on offer
+are shown at the top left while you study and answer.
+
+**Leaderboard:** when a run ends, its score is saved if it makes your top 5.
+That includes runs left early with Esc or Main menu, or by closing the popup;
+they keep the points earned so far. Open the leaderboard from the menu (or
+press L) or from the Game over screen. Scores are stored in the browser's
+local storage for the extension.
+
 ## Code
 
 Everything is in `popup.js`. The settings are at the top, including
-`PROGRESSIVE_STAGES` and `CORRECT_PER_STAGE` for progressive mode. Next comes
+`PROGRESSIVE_STAGES` and `CORRECT_PER_STAGE` for progressive mode, and
+`MAX_POINTS`, `POINTS_LOST_PER_SECOND` and `LEADERBOARD_SIZE` for scoring. Next comes
 the game logic (`spawnRandomObjects`, `createTestRound`, `createAnswerChoices`
 and the progressive-run helpers), then the canvas drawing and input handling.

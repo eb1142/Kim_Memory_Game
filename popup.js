@@ -20,6 +20,15 @@ const PROGRESSIVE_STAGES = Array.from(
 );
 const CORRECT_PER_STAGE = 5;
 
+// Progressive-mode scoring: a correct answer is worth MAX_POINTS, minus
+// POINTS_LOST_PER_SECOND for every whole second the answer took (never below 0).
+const MAX_POINTS = 1000;
+const POINTS_LOST_PER_SECOND = 50;
+
+// Leaderboard: the best LEADERBOARD_SIZE progressive runs, kept in localStorage.
+const LEADERBOARD_KEY = "kimsGame.leaderboard";
+const LEADERBOARD_SIZE = 5;
+
 // Palette
 const BG_TOP = "#161d2b";
 const BG_BOTTOM = "#0c101a";
@@ -184,8 +193,46 @@ function createAnswerChoices(missing, visible, choiceCount = CHOICE_COUNT) {
  * answer ends the run.
  */
 function newProgressiveRun() {
-  return { stage: 0, correctInStage: 0, totalCorrect: 0 };
+  return { stage: 0, correctInStage: 0, totalCorrect: 0, score: 0 };
 }
+
+/** Points for a correct answer that took the given number of seconds. */
+function pointsForTime(seconds) {
+  return Math.max(0, MAX_POINTS - POINTS_LOST_PER_SECOND * Math.floor(seconds));
+}
+
+/** The saved leaderboard, best score first. Bad or missing data gives []. */
+function loadLeaderboard() {
+  try {
+    const entries = JSON.parse(localStorage.getItem(LEADERBOARD_KEY));
+    if (!Array.isArray(entries)) return [];
+    return entries
+      .filter((e) => e && Number.isFinite(e.score) && Number.isFinite(e.date))
+      .slice(0, LEADERBOARD_SIZE);
+  } catch {
+    return [];
+  }
+}
+
+/**
+ * Add a finished run to the leaderboard. Returns its rank (1 = best), or 0 if
+ * it did not make the top LEADERBOARD_SIZE. Runs that scored nothing are not saved.
+ */
+function addToLeaderboard(entry) {
+  if (entry.score <= 0) return 0;
+  // Stable sort: an equal score that was set earlier stays ahead.
+  const entries = [...loadLeaderboard(), entry].sort((a, b) => b.score - a.score);
+  const rank = entries.indexOf(entry) + 1;
+  if (rank > LEADERBOARD_SIZE) return 0;
+  try {
+    localStorage.setItem(LEADERBOARD_KEY, JSON.stringify(entries.slice(0, LEADERBOARD_SIZE)));
+  } catch {
+    return 0; // storage unavailable: the score just isn't kept
+  }
+  return rank;
+}
+
+const formatScore = (n) => n.toLocaleString();
 
 const stageObjectCount = (run) => PROGRESSIVE_STAGES[run.stage];
 const isLastStage = (run) => run.stage === PROGRESSIVE_STAGES.length - 1;
@@ -437,6 +484,28 @@ function drawStageProgress(filled, right, cy) {
   });
 }
 
+/** "SCORE" and the run's score, left-aligned; plus the points on offer, if given. */
+function drawScore(score, left, cy, pointsOnOffer = null) {
+  ctx.font = FONTS.label;
+  ctx.letterSpacing = "2px";
+  const labelWidth = ctx.measureText("SCORE").width;
+  ctx.letterSpacing = "0px";
+  drawText("SCORE", left, cy, { font: FONTS.label, color: SUBTLE, align: "left", tracking: 2 });
+
+  const value = formatScore(score);
+  const valueLeft = left + labelWidth + 8;
+  drawText(value, valueLeft, cy, { font: FONTS.button, color: TEXT, align: "left" });
+  if (pointsOnOffer === null) return;
+
+  ctx.font = FONTS.button;
+  const offerLeft = valueLeft + ctx.measureText(value).width + 12;
+  drawText(`+${formatScore(pointsOnOffer)}`, offerLeft, cy, {
+    font: FONTS.button,
+    color: pointsOnOffer > 0 ? ACCENT : SUBTLE,
+    align: "left",
+  });
+}
+
 // ---------------------------------------------------------------------------
 // Buttons
 // ---------------------------------------------------------------------------
@@ -469,7 +538,8 @@ const decreaseButton = button("−", rect(290, 292, 52, 52), "round");
 const increaseButton = button("+", rect(458, 292, 52, 52), "round");
 const playButton = button("Start game", rect(240, 392, 320, 50), "primary");
 const progressiveButton = button("Progressive mode", rect(240, 452, 320, 46));
-const quitButton = button("Quit", rect(240, 508, 320, 46));
+const leaderboardButton = button("Leaderboard", rect(240, 508, 155, 46));
+const quitButton = button("Quit", rect(405, 508, 155, 46));
 
 const boardFrame = rect(40, 86, 720, 356);
 const BOARD_PADDING = 18;
@@ -492,16 +562,30 @@ const choiceCards = Array.from({ length: CHOICE_COUNT }, (_, index) =>
 const resultCard = rect(150, 50, 500, 500);
 const playAgainButton = button("Play again", rect(210, 466, 180, 48), "primary");
 const resultMenuButton = button("Main menu", rect(410, 466, 180, 48));
-const gameOverMenuButton = button("Main menu", rect(310, 466, 180, 48), "primary");
+const gameOverLeaderboardButton = button("Leaderboard", rect(210, 466, 180, 48));
+const gameOverMenuButton = button("Main menu", rect(410, 466, 180, 48), "primary");
+const leaderboardMenuButton = button("Main menu", rect(310, 466, 180, 48), "primary");
+
+const LEADERBOARD_ROW_HEIGHT = 42;
+const LEADERBOARD_ROW_GAP = 6;
+const leaderboardRows = Array.from({ length: LEADERBOARD_SIZE }, (_, index) =>
+  rect(190, 200 + index * (LEADERBOARD_ROW_HEIGHT + LEADERBOARD_ROW_GAP), 420, LEADERBOARD_ROW_HEIGHT)
+);
 
 // ---------------------------------------------------------------------------
 // State
 // ---------------------------------------------------------------------------
 
-let state = "menu"; // menu | study | test | correct | incorrect | complete | game_over
+let state = "menu"; // menu | study | test | correct | incorrect | complete | game_over | leaderboard
 let mode = "classic"; // classic | progressive
 let run = newProgressiveRun();
 let lastOutcome = "";
+let roundStartedAt = 0; // performance.now() when the current board appeared for study
+let runActive = false; // a progressive run is in progress and not yet saved
+let lastAnswerSeconds = 0;
+let lastPoints = 0;
+let lastRank = 0; // leaderboard rank of the run that just ended, 0 if none
+let lastRunDate = 0; // date of the run that just ended, to highlight it on the leaderboard
 let objectCount = OBJECT_COUNT;
 let objects = [];
 let visibleObjects = [];
@@ -517,6 +601,7 @@ function currentCount() {
 function newBoard() {
   objects = spawnRandomObjects(currentCount(), gameArea);
   state = "study";
+  roundStartedAt = performance.now();
 }
 
 function startGame() {
@@ -527,6 +612,7 @@ function startGame() {
 function startProgressive() {
   mode = "progressive";
   run = newProgressiveRun();
+  runActive = true;
   lastOutcome = "";
   newBoard();
 }
@@ -546,18 +632,52 @@ function beginTest() {
   state = "test";
 }
 
+/** Time on the current round so far: study time plus test time. */
+const secondsSinceRoundStarted = () => (performance.now() - roundStartedAt) / 1000;
+
 function choose(index) {
   if (!missingObject || index >= answerChoices.length) return;
   selectedChoice = answerChoices[index];
   const correct = sameStyle(selectedChoice, missingObject);
   if (mode === "progressive") {
+    lastAnswerSeconds = secondsSinceRoundStarted();
+    lastPoints = correct ? pointsForTime(lastAnswerSeconds) : 0;
+    run.score += lastPoints;
     lastOutcome = recordAnswer(run, correct);
     if (lastOutcome === "complete" || lastOutcome === "game_over") {
+      endRun();
       state = lastOutcome;
       return;
     }
   }
   state = correct ? "correct" : "incorrect";
+}
+
+/**
+ * Save the progressive run to the leaderboard. Called when it ends, and also
+ * when it is left early (menu, Esc, or closing the popup). Saves only once.
+ */
+function endRun() {
+  if (!runActive) return;
+  runActive = false;
+  lastRunDate = Date.now();
+  lastRank = addToLeaderboard({
+    score: run.score,
+    stage: run.stage + 1,
+    correct: run.totalCorrect,
+    complete: lastOutcome === "complete",
+    date: lastRunDate,
+  });
+}
+
+function openLeaderboard() {
+  state = "leaderboard";
+}
+
+function returnToMenu() {
+  endRun(); // a run left early still counts
+  state = "menu";
+  lastRunDate = 0; // only highlight a run on the leaderboard straight after it ends
 }
 
 function changeCount(delta) {
@@ -566,11 +686,14 @@ function changeCount(delta) {
 
 function clickableRects() {
   if (state === "menu") {
-    return [decreaseButton, increaseButton, playButton, progressiveButton, quitButton].map((b) => b.rect);
+    return [decreaseButton, increaseButton, playButton, progressiveButton, leaderboardButton, quitButton].map(
+      (b) => b.rect
+    );
   }
   if (state === "study") return [menuButton, beginTestButton].map((b) => b.rect);
   if (state === "test") return choiceCards;
-  if (state === "game_over") return [gameOverMenuButton.rect];
+  if (state === "game_over") return [gameOverLeaderboardButton, gameOverMenuButton].map((b) => b.rect);
+  if (state === "leaderboard") return [leaderboardMenuButton.rect];
   return [playAgainButton, resultMenuButton].map((b) => b.rect);
 }
 
@@ -607,8 +730,9 @@ function drawMenu() {
   });
   drawButton(playButton);
   drawButton(progressiveButton);
+  drawButton(leaderboardButton);
   drawButton(quitButton);
-  drawText("← →  adjust   ·   Enter  start   ·   P  progressive", cx, 586, {
+  drawText("← →  adjust   ·   Enter  start   ·   P  progressive   ·   L  leaderboard", cx, 586, {
     font: FONTS.small,
     color: SUBTLE,
   });
@@ -620,8 +744,13 @@ function stepLabel(step, name) {
   return `STAGE ${run.stage + 1} OF ${PROGRESSIVE_STAGES.length}  ·  ${name}`;
 }
 
+/** Stage pips and score in progressive mode; the points on offer while testing. */
 function drawProgressIfProgressive() {
-  if (mode === "progressive") drawStageProgress(run.correctInStage, boardFrame.x + boardFrame.w, 40);
+  if (mode !== "progressive") return;
+  drawStageProgress(run.correctInStage, boardFrame.x + boardFrame.w, 40);
+  const timed = state === "study" || state === "test";
+  const offer = timed ? pointsForTime(secondsSinceRoundStarted()) : null;
+  drawScore(run.score, boardFrame.x, 40, offer);
 }
 
 function drawStudy() {
@@ -709,14 +838,19 @@ function drawComplete() {
   const stats = [
     ["STAGES", PROGRESSIVE_STAGES.length],
     ["CORRECT", run.totalCorrect],
+    ["SCORE", formatScore(run.score)],
   ];
+  const tileWidth = 130;
+  const tileGap = 12;
+  const tilesLeft = cx - (stats.length * tileWidth + (stats.length - 1) * tileGap) / 2;
   stats.forEach(([caption, value], index) => {
-    const tile = rect(cx - 127 + index * 134, 284, 120, 100);
+    const tile = rect(tilesLeft + index * (tileWidth + tileGap), 270, tileWidth, 100);
     drawPanel(tile, BOARD, { radius: 14, border: BORDER });
     const c = centerOf(tile);
     drawText(String(value), c.x, c.y - 10, { font: FONTS.count, color: TEXT });
     drawLabel(caption, c.x, tile.y + tile.h - 20, SUBTLE);
   });
+  drawRankLine(cx, 412);
   playAgainButton.label = "Play again";
   drawButton(playAgainButton);
   drawButton(resultMenuButton);
@@ -733,9 +867,69 @@ function drawGameOver() {
     236,
     { font: FONTS.body, color: MUTED }
   );
-  drawObjectTile(selectedChoice, cx - 78, 330, "YOUR PICK", DANGER);
-  drawObjectTile(missingObject, cx + 78, 330, "MISSING", SUCCESS);
+  drawObjectTile(selectedChoice, cx - 78, 320, "YOUR PICK", DANGER);
+  drawObjectTile(missingObject, cx + 78, 320, "MISSING", SUCCESS);
+  drawRankLine(cx, 428);
+  drawButton(gameOverLeaderboardButton);
   drawButton(gameOverMenuButton);
+}
+
+/** The final score, and where it placed on the leaderboard. */
+function drawRankLine(cx, cy) {
+  const score = `FINAL SCORE ${formatScore(run.score)}`;
+  if (lastRank === 1) drawLabel(`${score}  ·  NEW HIGH SCORE!`, cx, cy, ACCENT);
+  else if (lastRank > 1) drawLabel(`${score}  ·  #${lastRank} ON YOUR LEADERBOARD`, cx, cy, ACCENT);
+  else drawLabel(score, cx, cy, MUTED);
+}
+
+function formatDate(timestamp) {
+  return new Date(timestamp).toLocaleDateString(undefined, {
+    day: "numeric",
+    month: "short",
+    year: "numeric",
+  });
+}
+
+function drawLeaderboard() {
+  const cx = WIDTH / 2;
+  drawPanel(resultCard, SURFACE, { radius: 24, border: BORDER, shadow: 28 });
+  drawLabel("PROGRESSIVE MODE", cx, 98, ACCENT);
+  drawText(`Top ${LEADERBOARD_SIZE} scores`, cx, 136, { font: FONTS.result, color: TEXT });
+
+  const first = leaderboardRows[0];
+  const columns = { rank: first.x + 22, score: first.x + 60, reached: first.x + 240, date: first.x + first.w - 18 };
+  const headerOptions = { font: FONTS.label, color: SUBTLE, tracking: 2 };
+  drawText("SCORE", columns.score, 182, { ...headerOptions, align: "left" });
+  drawText("REACHED", columns.reached, 182, { ...headerOptions, align: "left" });
+  drawText("DATE", columns.date, 182, { ...headerOptions, align: "right" });
+
+  const entries = loadLeaderboard();
+  leaderboardRows.forEach((row, index) => {
+    const entry = entries[index];
+    const latest = entry && entry.date === lastRunDate;
+    drawPanel(row, BOARD, { radius: 12, border: latest ? ACCENT : BORDER, borderWidth: latest ? 2 : 1 });
+    const cy = row.y + row.h / 2;
+    drawText(String(index + 1), columns.rank, cy, {
+      font: FONTS.button,
+      color: index === 0 && entry ? ACCENT : SUBTLE,
+    });
+    if (!entry) {
+      drawText("—", columns.score, cy, { font: FONTS.body, color: SUBTLE, align: "left" });
+      return;
+    }
+    drawText(formatScore(entry.score), columns.score, cy, { font: FONTS.button, color: TEXT, align: "left" });
+    const reached = entry.complete ? "All stages" : `Stage ${entry.stage}`;
+    drawText(reached, columns.reached, cy, { font: FONTS.small, color: MUTED, align: "left" });
+    drawText(formatDate(entry.date), columns.date, cy, { font: FONTS.small, color: MUTED, align: "right" });
+  });
+
+  if (entries.length === 0) {
+    drawText("No scores yet. Play progressive mode to set one.", cx, 450, {
+      font: FONTS.small,
+      color: SUBTLE,
+    });
+  }
+  drawButton(leaderboardMenuButton);
 }
 
 function drawResult() {
@@ -749,6 +943,10 @@ function drawResult() {
     color: correct ? SUCCESS : DANGER,
   });
   drawText(text.message, cx, 236, { font: FONTS.body, color: MUTED });
+  if (mode === "progressive") {
+    const points = `+${formatScore(lastPoints)} POINTS IN ${lastAnswerSeconds.toFixed(1)}s`;
+    drawLabel(`${points}  ·  SCORE ${formatScore(run.score)}`, cx, 262, lastPoints > 0 ? ACCENT : SUBTLE);
+  }
   playAgainButton.label = text.button;
   if (correct || !selectedChoice) {
     drawObjectTile(missingObject, cx, 330, "MISSING", SUCCESS);
@@ -767,6 +965,7 @@ function render() {
   else if (state === "test") drawTest();
   else if (state === "complete") drawComplete();
   else if (state === "game_over") drawGameOver();
+  else if (state === "leaderboard") drawLeaderboard();
   else drawResult();
 
   const hovering = clickableRects().some((r) => contains(r, mouse));
@@ -806,18 +1005,22 @@ canvas.addEventListener("mousedown", (event) => {
     else if (hit(increaseButton)) changeCount(1);
     else if (hit(playButton)) startGame();
     else if (hit(progressiveButton)) startProgressive();
+    else if (hit(leaderboardButton)) openLeaderboard();
     else if (hit(quitButton)) window.close();
   } else if (state === "study") {
     if (hit(beginTestButton)) beginTest();
-    else if (hit(menuButton)) state = "menu";
+    else if (hit(menuButton)) returnToMenu();
   } else if (state === "test") {
     const index = choiceCards.findIndex((card) => contains(card, point));
     if (index !== -1) choose(index);
   } else if (state === "game_over") {
-    if (hit(gameOverMenuButton)) state = "menu";
+    if (hit(gameOverLeaderboardButton)) openLeaderboard();
+    else if (hit(gameOverMenuButton)) returnToMenu();
+  } else if (state === "leaderboard") {
+    if (hit(leaderboardMenuButton)) returnToMenu();
   } else {
     if (hit(playAgainButton)) continuePlaying();
-    else if (hit(resultMenuButton)) state = "menu";
+    else if (hit(resultMenuButton)) returnToMenu();
   }
   render();
 });
@@ -833,11 +1036,13 @@ window.addEventListener("keydown", (event) => {
 
   if (key === "Escape") {
     if (state === "menu") window.close();
-    else state = "menu";
+    else returnToMenu();
   } else if (state === "menu" && (key === "Enter" || key === " ")) {
     startGame();
   } else if (state === "menu" && (key === "p" || key === "P")) {
     startProgressive();
+  } else if (["menu", "game_over"].includes(state) && (key === "l" || key === "L")) {
+    openLeaderboard();
   } else if (state === "menu" && (key === "ArrowLeft" || key === "ArrowDown")) {
     changeCount(-1);
   } else if (state === "menu" && (key === "ArrowRight" || key === "ArrowUp")) {
@@ -848,8 +1053,8 @@ window.addEventListener("keydown", (event) => {
     choose(ANSWER_KEYS[code]);
   } else if (["correct", "incorrect", "complete"].includes(state) && key === "Enter") {
     continuePlaying();
-  } else if (state === "game_over" && key === "Enter") {
-    state = "menu";
+  } else if (["game_over", "leaderboard"].includes(state) && key === "Enter") {
+    returnToMenu();
   } else {
     handled = false;
   }
@@ -858,6 +1063,17 @@ window.addEventListener("keydown", (event) => {
     event.preventDefault();
     render();
   }
+});
+
+// Redraw during progressive rounds so the points on offer count down live.
+setInterval(() => {
+  if ((state === "study" || state === "test") && mode === "progressive") render();
+}, 100);
+
+// Closing the popup mid-run (clicking away, Esc from the menu) still saves the score.
+window.addEventListener("pagehide", endRun);
+document.addEventListener("visibilitychange", () => {
+  if (document.visibilityState === "hidden") endRun();
 });
 
 // Draw once fonts are ready so the first frame uses the right typeface.
